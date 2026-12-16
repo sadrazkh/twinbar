@@ -348,6 +348,24 @@ Found from a real VS Code 1.147 twin's logs:
   walks it and runs `icacls /reset /T` on any folder it can't open; owners
   may always rewrite a DACL. Backups and sizes already skipped such folders.
 
+## Phase 12: the Codex app's sign-in (0.13.0)
+
+- The Codex app (Store package `OpenAI.Codex`, Electron) resolves its home as
+  `process.env.CODEX_HOME ?? ~/.codex` and passes it to its codex.exe
+  app-server, which keeps `auth.json` there: a twin shared the sign-in.
+- Package activation (`IApplicationActivationManager`) passes arguments but no
+  environment. Starting `ChatGPT.exe` from WindowsApps directly does pass it,
+  but the process has no package identity (its updater and Windows runtime
+  framework complain). Starting it through its execution alias
+  (`%LOCALAPPDATA%\Microsoft\WindowsApps\chatgpt-desktop.exe`) with
+  CreateProcess kept the identity (`GetPackageFullName`) and the environment:
+  codex.exe ran with the twin's `CODEX_HOME`, signed out.
+- So a Store profile with environment to pass records its alias
+  (`launchAlias`, from the manifest's `ExecutionAlias`); the launcher starts
+  it through the alias when it's there and falls back to activation.
+- `install` (and so every update) rebuilds profiles made by an older
+  Twinbar that aren't open.
+
 ## Not planned
 
 - macOS or Linux. On a Mac, use [DoppelDock](https://github.com/ZarinLab/doppeldock),

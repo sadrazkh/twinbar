@@ -66,7 +66,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$script:TwinbarVersion = '0.12.0'
+$script:TwinbarVersion = '0.13.0'
 $script:SelfPath = $MyInvocation.MyCommand.Path
 $script:AppId = 'Twinbar.App' # the Twinbar window's own taskbar ID
 $script:CommandGiven = $PSBoundParameters.ContainsKey('Command')
@@ -88,7 +88,7 @@ $script:Appearances = [ordered]@{
 $script:RecordFields = @(
   'schema', 'id', 'name', 'appName', 'appId', 'appKind', 'family', 'launchExe', 'realExe', 'packageApp',
   'dataDir', 'shortcut', 'aumid', 'launcher', 'style', 'color', 'badge', 'appearance', 'proxy', 'userArgs', 'userEnv', 'extraArgs',
-  'appEnv', 'icon', 'created', 'updated', 'twinbarVersion'
+  'appEnv', 'launchAlias', 'icon', 'created', 'updated', 'twinbarVersion'
 )
 
 # ---------------------------------------------------------------------------
@@ -1130,7 +1130,7 @@ namespace TwinbarLauncher {
     const uint WmGetIcon = 0x7F, WmSetIcon = 0x80, AbortIfHung = 2;
 
     static string logPath, profileId, appId, displayName, relaunchCommand, iconResource, iconFile;
-    static string launchExe, appKind, packageApp, exeBaseName, extraArgs, dataDir, proxy, userEnv, appEnv, family;
+    static string launchExe, appKind, packageApp, exeBaseName, extraArgs, dataDir, proxy, userEnv, appEnv, launchAlias, family;
     static readonly Dictionary<int, IntPtr> iconsBySize = new Dictionary<int, IntPtr>();
     static Regex dataDirArgument;
     static IntPtr mainProcess = IntPtr.Zero, hook = IntPtr.Zero;
@@ -1176,6 +1176,7 @@ namespace TwinbarLauncher {
       proxy = Text(record, "proxy");
       userEnv = Text(record, "userEnv");
       appEnv = Text(record, "appEnv");
+      launchAlias = Text(record, "launchAlias");
       family = Text(record, "family");
       exeBaseName = Path.GetFileNameWithoutExtension(Text(record, "realExe"));
       displayName = Text(record, "appName") + " " + Text(record, "name");
@@ -1279,7 +1280,24 @@ namespace TwinbarLauncher {
       if (family == "telegram") KeepTelegramLinks();
       string folderArgument = family == "telegram" ? "-workdir \"" + dataDir + "\"" : "--user-data-dir=\"" + dataDir + "\"";
       string arguments = (folderArgument + " " + extraArgs).Trim();
-      if (appKind == "store") {
+      string exe = launchExe;
+      string workingDir = Path.GetDirectoryName(launchExe);
+      bool viaAlias = false;
+      // A Store app started through its execution alias keeps its package identity
+      // and, unlike with package activation, gets the environment set below.
+      if (appKind == "store" && launchAlias.Length > 0) {
+        string aliasDir = Environment.GetEnvironmentVariable("TWINBAR_ALIAS_DIR");
+        if (String.IsNullOrEmpty(aliasDir)) aliasDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft\\WindowsApps");
+        string alias = Path.Combine(aliasDir, launchAlias);
+        if (File.Exists(alias)) {
+          exe = alias;
+          workingDir = dataDir;
+          viaAlias = true;
+        } else {
+          Log(profileId + ": its alias " + alias + " is gone; starting it without its own environment");
+        }
+      }
+      if (appKind == "store" && !viaAlias) {
         IApplicationActivationManager manager = (IApplicationActivationManager)new ApplicationActivationManager();
         uint pid;
         int hr = manager.ActivateApplication(packageApp, arguments, 0, out pid);
@@ -1288,9 +1306,9 @@ namespace TwinbarLauncher {
         }
         return;
       }
-      ProcessStartInfo info = new ProcessStartInfo(launchExe, arguments);
+      ProcessStartInfo info = new ProcessStartInfo(exe, arguments);
       info.UseShellExecute = false;
-      info.WorkingDirectory = Path.GetDirectoryName(launchExe);
+      info.WorkingDirectory = workingDir;
       if (proxy.Length > 0) {
         // For the app's own code outside Chromium (Node.js), where it honours these.
         // HTTPS_PROXY and HTTP_PROXY only for an HTTP proxy: most Node code can't use a
@@ -1837,6 +1855,7 @@ function Invoke-Install([string] $Folder, [string] $MenuDir, [switch] $OnPath) {
   [IO.File]::WriteAllText($marker, $script:TwinbarVersion, $script:Utf8NoBom)
   # Opening a profile tries again, so this doesn't stop the install.
   try { [void](Initialize-Launcher) } catch { Write-Warning "$($_.Exception.Message)" }
+  Update-OldProfiles
 
   $menu = if ($MenuDir) { Resolve-FullPath $MenuDir } else { Get-DefaultShortcutDir }
   $shortcut = Join-Path $menu 'Twinbar.lnk'
@@ -2427,6 +2446,12 @@ function Get-CodeEditorProduct($Record) {
 # unless CLAUDE_CONFIG_DIR and CODEX_HOME say otherwise; the launcher makes the folders.
 function Set-CodeEditorFolders([System.Collections.IDictionary] $Record) {
   $Record.appEnv = ''
+  # The Codex app (Microsoft Store) keeps its sign-in in %USERPROFILE%\.codex too,
+  # through the codex.exe it runs, unless CODEX_HOME says otherwise.
+  if (Test-CodexApp $Record) {
+    $Record.appEnv = 'CODEX_HOME={0}' -f (Join-Path $Record.dataDir 'codex')
+    return
+  }
   $editor = Get-CodeEditorProduct $Record
   if (-not $editor) { return }
   if ($editor.HasSharedData -and (Get-RecordValue $Record 'userArgs') -notmatch '(?i)--shared-data-dir') {
@@ -2435,7 +2460,49 @@ function Set-CodeEditorFolders([System.Collections.IDictionary] $Record) {
   $Record.appEnv = 'CLAUDE_CONFIG_DIR={0};CODEX_HOME={1}' -f (Join-Path $Record.dataDir 'claude'), (Join-Path $Record.dataDir 'codex')
 }
 
+function Test-CodexApp($Record) {
+  return ($Record.appKind -eq 'store' -and "$(Get-RecordValue $Record 'packageApp')" -match '^OpenAI\.Codex_[^!]+!App$')
+}
+
+# Where Store apps' execution aliases are (%LOCALAPPDATA%\Microsoft\WindowsApps).
+function Get-AliasDir {
+  if ($env:TWINBAR_ALIAS_DIR) { return $env:TWINBAR_ALIAS_DIR }
+  return (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Microsoft\WindowsApps')
+}
+
+# A Store app's execution alias, if it has one: started through it (CreateProcess),
+# the app keeps its package identity and gets the environment variables its
+# launcher sets, which package activation can't pass. '' if it has none.
+function Get-StoreLaunchAlias([string] $PackageApp) {
+  if ($PackageApp -notmatch '^(([^_!]+)_[^!]+)!(.+)$') { return '' }
+  $family = $Matches[1]; $name = $Matches[2]; $appId = $Matches[3]
+  $packages = @(Get-AppxPackage -Name $name -ErrorAction SilentlyContinue | Where-Object { $_.PackageFamilyName -ieq $family -and $_.InstallLocation })
+  foreach ($e in @($packages | ForEach-Object { Get-StoreAppEntries $_ } | Where-Object { $_.AppId -ieq $appId })) {
+    foreach ($a in @($e.Aliases)) {
+      if ($a -and [IO.File]::Exists((Join-Path (Get-AliasDir) $a))) { return $a }
+    }
+  }
+  return ''
+}
+
+# Whether the launcher starts a Store app through its alias: only when it has
+# environment variables to give it.
+function Set-StoreLaunch([System.Collections.IDictionary] $Record) {
+  $Record.launchAlias = ''
+  if ($Record.appKind -ne 'store') { return }
+  if (-not ((Get-RecordValue $Record 'appEnv') -or (Get-RecordValue $Record 'userEnv'))) { return }
+  $Record.launchAlias = Get-StoreLaunchAlias (Get-RecordValue $Record 'packageApp')
+}
+
 function Get-FamilyNotes($Record) {
+  if (Test-CodexApp $Record) {
+    if (Get-RecordValue $Record 'launchAlias') {
+      "Sign-in: this profile signs in to Codex on its own; its settings start empty, in its data folder's codex folder."
+    } else {
+      "Sign-in: this Codex has no command alias to start it with a folder of its own, so it shares your main Codex's sign-in (%USERPROFILE%\.codex). Update Codex from the Microsoft Store, then run: twinbar rebuild $($Record.id)"
+    }
+    return
+  }
   if ($Record.family -eq 'telegram') {
     "Telegram: links (tg://) keep opening in your main Telegram. In this profile, leave Settings > Advanced > 'Launch Telegram when system starts' off: it would replace your main Telegram's start-up entry."
     return
@@ -2502,11 +2569,14 @@ function Get-StoreAppEntries($Package) {
     $exe = $node.GetAttribute('Executable')
     if (-not $exe -or $exe -notmatch '\.exe$') { continue }
     $aliases = @($node.SelectNodes(".//*[local-name()='ExecutionAlias']") | ForEach-Object { $_.GetAttribute('Alias') })
+    $visual = $node.SelectSingleNode("*[local-name()='VisualElements']")
     [pscustomobject]@{
       Exe           = Join-Path $Package.InstallLocation $exe
       AppId         = $node.GetAttribute('Id')
       PackageFamily = $Package.PackageFamilyName
       Aliases       = $aliases
+      # AppListEntry="none": not in the Start menu (Claude's ClaudeDirect, say).
+      Listed        = -not ($visual -and $visual.GetAttribute('AppListEntry') -eq 'none')
     }
   }
 }
@@ -2538,6 +2608,10 @@ function Resolve-StoreApp([string] $Value) {
   }
   $electron = @($entries | Where-Object { Test-ElectronDir (Split-Path -Parent $_.Exe) })
   if (-not $electron.Count) { Stop-Twinbar "'$Value' is a Microsoft Store app, but not an Electron app" }
+  # A package may also declare hidden entries for the same app (Claude 19.x has
+  # ClaudeDirect); the one in the Start menu is the app.
+  $listed = @($electron | Where-Object { $_.Listed })
+  if ($electron.Count -gt 1 -and $listed.Count -eq 1) { $electron = $listed }
   if ($electron.Count -gt 1) {
     Stop-Twinbar ("'{0}' matches more than one app; give one of: {1}" -f $Value, (($electron | ForEach-Object { "$($_.PackageFamily)!$($_.AppId)" }) -join ', '))
   }
@@ -2885,6 +2959,7 @@ function Publish-Profile([System.Collections.IDictionary] $Record) {
   $Record.launcher = Initialize-Launcher
   $Record.extraArgs = Get-ExtraArgs $Record.appearance $Record.proxy $Record.appKind $Record.userArgs $Record.family
   Set-CodeEditorFolders $Record
+  Set-StoreLaunch $Record
   if ($Record.family -eq 'telegram') { Set-TelegramOptions $Record.dataDir }
   $oldIcon = $Record.icon
   # Store apps move with every update, so even their original icon gets a copy.
@@ -2937,7 +3012,7 @@ function Get-LookNote($Record) {
 
 # Windows starts Store apps itself (package activation), which takes no environment.
 function Get-EnvNotes($Record) {
-  if ($Record.appKind -eq 'store' -and $Record.userEnv) {
+  if ($Record.appKind -eq 'store' -and $Record.userEnv -and -not (Get-RecordValue $Record 'launchAlias')) {
     "Note: Windows doesn't let Store apps be given environment variables, so only the extra arguments apply to $($Record.appName)."
   }
 }
@@ -3198,6 +3273,18 @@ function Invoke-Rebuild([string] $Which, [string] $AppPath, [switch] $Every) {
     }
   }
   if ($failed.Count) { Stop-Twinbar "couldn't rebuild: $($failed -join ', ')" }
+}
+
+# After an update: profiles made by an older Twinbar get what this one gives them
+# (folders of their own for Codex, say), as rebuild would. Open ones are left for
+# twinbar rebuild, which doctor suggests.
+function Update-OldProfiles {
+  foreach ($p in @(Get-AllProfiles)) {
+    if ((Get-RecordValue $p 'twinbarVersion') -eq $script:TwinbarVersion) { continue }
+    $script:DataDirProcesses = $null
+    if (@(Get-ProfileProcesses $p).Count) { continue }
+    try { [void](Invoke-Rebuild $p.id) } catch { Write-Verbose "couldn't rebuild $($p.id): $($_.Exception.Message)" }
+  }
 }
 
 function Test-TcpPort([string] $TargetHost, [int] $Port, [int] $TimeoutMs) {

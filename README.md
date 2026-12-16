@@ -187,7 +187,7 @@ Options for `new` (and, except the last three, `change`):
 | `-Appearance A` | `system` (default), `light` or `dark`. Works for apps that follow Windows' light or dark setting; apps with their own theme setting keep it per profile anyway. |
 | `-Proxy P` | `socks5://host:port`, `http://host:port` or `https://host:port`: the profile's traffic goes through it, and if it's down the profile is offline rather than going around it (see [Proxy and kill switch](#proxy-and-kill-switch)). `-Proxy none` with `change` removes it. |
 | `-AppArgs "..."` | Extra command-line switches for the app, after Twinbar's own, like `--disable-gpu`. `none` removes them. |
-| `-Environment "N=v;N2=v"` | Environment variables for the app, `NAME=value` separated by `;`. Not for Microsoft Store apps (Windows starts those itself). `none` removes them. |
+| `-Environment "N=v;N2=v"` | Environment variables for the app, `NAME=value` separated by `;`. For a Microsoft Store app only if it has a command alias (Codex does): Windows starts the others itself. `none` removes them. |
 | `-DataDir DIR` | Keep the profile's data in another folder |
 | `-AdoptDataDir` | Use a data folder that already has data in it |
 | `-ShortcutDir DIR` | Put the shortcut somewhere other than the Start menu |
@@ -345,7 +345,7 @@ quits after it closes.
 | Normal installs | The app's own `.exe` is started. |
 | Telegram Desktop | `Telegram.exe` is started with `-workdir` and the profile's folder. |
 | Squirrel installs (Slack, Discord, Postman...) | The launcher in the app's install folder is started; it always runs the newest version, so profiles keep working after the app updates. |
-| Microsoft Store apps (Claude...) | Started through Windows' package activation, with the profile's arguments. Their data is kept in `%USERPROFILE%\Twinbar\<app>\<name>\`: Windows redirects what a Store app writes under AppData into the app's own package, where Twinbar couldn't see or remove it. |
+| Microsoft Store apps (Claude, Codex...) | Started through Windows' package activation, with the profile's arguments; or, when the profile has environment variables to give the app, through the app's command alias (`%LOCALAPPDATA%\Microsoft\WindowsApps\<alias>.exe`), which keeps its package identity and passes them on. Their data is kept in `%USERPROFILE%\Twinbar\<app>\<name>\`: Windows redirects what a Store app writes under AppData into the app's own package, where Twinbar couldn't see or remove it. |
 | The Twinbar window | `Twinbar.exe` in the install folder, next to `twinbar.ps1`, compiled on your computer by `install`. It runs the script's window inside PowerShell without a console, with its own icon and taskbar button. |
 
 Twinbar never modifies the app. Removing moves files to the Recycle Bin, and a
@@ -364,6 +364,10 @@ data folder is only ever removed if it carries that profile's marker.
   (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`), so they sign in separately and start
   without your settings. Other extensions that keep a sign-in in your user
   folder share it.
+- **The Codex app** (Microsoft Store) keeps its sign-in in `%USERPROFILE%\.codex`;
+  a twin gets a `codex` folder of its own (`CODEX_HOME`) and is started
+  through its command alias, so it signs in separately and starts without
+  your settings.
 - **Antigravity** (Google's agent app) keeps your Google sign-in in Windows
   Credential Manager (`gemini:antigravity`) and its agent's data in
   `%USERPROFILE%\.gemini\antigravity`, so every copy would be signed in to

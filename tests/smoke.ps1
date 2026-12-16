@@ -597,6 +597,18 @@ try {
   $plainRecord = [ordered]@{ family = 'electron'; appKind = 'standard'; realExe = $stdExe; dataDir = 'C:\d\x'; userArgs = ''; extraArgs = ''; appEnv = 'stale' }
   Set-CodeEditorFolders $plainRecord
   Assert-Equal '|' ('{0}|{1}' -f $plainRecord.extraArgs, $plainRecord.appEnv) 'other apps get neither'
+  # The Codex app from the Microsoft Store keeps its sign-in in %USERPROFILE%\.codex.
+  $codexRecord = [ordered]@{ family = 'electron'; appKind = 'store'; packageApp = 'OpenAI.Codex_2p2nqsd0c76g0!App'; realExe = 'C:\nowhere\ChatGPT.exe'; dataDir = 'C:\d\codex2'; userArgs = ''; extraArgs = ''; userEnv = '' }
+  Set-CodeEditorFolders $codexRecord
+  Assert-Equal 'CODEX_HOME=C:\d\codex2\codex' $codexRecord.appEnv 'the Codex app: a CODEX_HOME of its own'
+  Assert-True (-not (Test-CodexApp ([ordered]@{ appKind = 'store'; packageApp = 'OpenAI.Codex_2p2nqsd0c76g0!CodexChromeNativeHost' }))) "only Codex's main app counts"
+  $plainRecord.launchAlias = 'stale'
+  Set-StoreLaunch $plainRecord
+  Assert-Equal '' $plainRecord.launchAlias 'an app not from the Store is started as it is'
+  $storeNoEnv = [ordered]@{ appKind = 'store'; packageApp = 'OpenAI.Codex_2p2nqsd0c76g0!App'; appEnv = ''; userEnv = '' }
+  Set-StoreLaunch $storeNoEnv
+  Assert-Equal '' $storeNoEnv.launchAlias 'a Store app with no environment to pass is activated as before'
+  Assert-Equal '' (Get-StoreLaunchAlias 'No.Such_package!App') "no alias for a package that isn't there"
   Remove-Item -LiteralPath (Join-Path $commitDir 'resources.pak')
   Assert-Throws { Resolve-ElectronApp (Join-Path $versioned 'Code.exe') } "doesn't look like an Electron app" "a version folder counts only with Electron's own files in it"
   [IO.File]::WriteAllText((Join-Path $commitDir 'resources.pak'), 'stand-in')
@@ -692,11 +704,13 @@ try {
       </Extensions>
     </Application>
     <Application Id="Helper" Executable="helper\Helper.exe" EntryPoint="Windows.FullTrustApplication" />
+    <Application Id="MainDirect" Executable="app\FakeApp.exe"><VisualElements AppListEntry="none" /></Application>
   </Applications>
 </Package>
 '@)
   $entries = @(Get-StoreAppEntries ([pscustomobject]@{ InstallLocation = $pkgDir; PackageFamilyName = 'Fake.App_abc123' }))
-  Assert-Equal 'Main Helper' (($entries | ForEach-Object { $_.AppId }) -join ' ') 'Store manifest: both apps found'
+  Assert-Equal 'Main Helper MainDirect' (($entries | ForEach-Object { $_.AppId }) -join ' ') 'Store manifest: all apps found'
+  Assert-Equal 'True True False' (($entries | ForEach-Object { $_.Listed }) -join ' ') 'Store manifest: a hidden entry (AppListEntry none) is marked'
   Assert-Equal 'fake-app.exe' ($entries[0].Aliases -join ',') 'Store manifest: the alias found'
   Assert-Equal (Join-Path $pkgDir 'app\FakeApp.exe') $entries[0].Exe 'Store manifest: the exe found'
   Assert-Throws { Resolve-ElectronApp 'NoSuchApp4711' } "no file, folder, Start menu app or Microsoft Store app" 'an unknown app name is refused'
@@ -1216,6 +1230,43 @@ try {
     ((@(Get-Content -LiteralPath (Join-Path $twHome 'logs\launcher.log') -ErrorAction SilentlyContinue) -match [regex]::Escape($coder.id)) -join ' | ')
   Assert-True $coderQuit 'it quit, and its launcher too' $why
   Assert-Cli (Invoke-Cli @('remove', $coder.id, '-DeleteData')) 0 'Removed' 'remove the VS Code twin'
+
+  # -------------------------------------------------------------------------
+  Write-Section 'Store app through its alias'
+  # A Store profile whose app gets environment variables (the Codex app's
+  # CODEX_HOME): the launcher starts it through its execution alias, which keeps
+  # its package identity and, unlike package activation, passes the environment.
+  # The fake app stands in for the alias.
+  $aliasDir = Join-Path $root 'aliases'
+  New-FakeExe (Join-Path $aliasDir 'fake-alias.exe')
+  $aliasExe = Join-Path $aliasDir 'fake-alias.exe'
+  $aliasData = Join-Path $root 'alias data'
+  [void][IO.Directory]::CreateDirectory($aliasData)
+  [IO.File]::WriteAllText((Join-Path $aliasData 'stay.txt'), 'keep running')
+  $aliasRecord = [ordered]@{
+    schema = 3; id = 'fakestore.alias'; name = 'Alias'; appName = 'Fake Store'; appId = 'fakestore'; appKind = 'store'; family = 'electron'
+    launchExe = $aliasExe; realExe = $aliasExe; packageApp = 'Fake.Store_test!App'; dataDir = $aliasData
+    shortcut = (Join-Path $menu 'Fake Store Alias.lnk'); aumid = 'Twinbar.fakestore.alias'; launcher = (Join-Path $twHome 'bin\twinbar-launcher.exe')
+    userEnv = 'TWINBAR_TEST_VAR=alias'; extraArgs = ''; appEnv = ('CODEX_HOME={0}\codex' -f $aliasData); launchAlias = 'fake-alias.exe'
+  }
+  $aliasRecordFile = Join-Path $twHome 'profiles\fakestore.alias.json'
+  [IO.File]::WriteAllText($aliasRecordFile, ($aliasRecord | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))
+  $env:TWINBAR_ALIAS_DIR = $aliasDir
+  try { Start-Process -FilePath $aliasRecord.launcher -ArgumentList 'fakestore.alias' -WindowStyle Hidden } finally { Remove-Item Env:\TWINBAR_ALIAS_DIR }
+  $aliasLaunched = Join-Path $aliasData 'launched.txt'
+  if (Wait-Until { Test-Path -LiteralPath $aliasLaunched } 20) {
+    $lines = [IO.File]::ReadAllLines($aliasLaunched)
+    $got = @('codexhome', 'testvar' | ForEach-Object { $k = $_; @($lines | Where-Object { $_ -like "$k=*" })[0] }) -join '|'
+    Assert-Equal ('codexhome={0}\codex|testvar=alias' -f $aliasData) $got 'the app is started through its alias, with its environment'
+    Assert-True (Test-Path -LiteralPath (Join-Path $aliasData 'codex') -PathType Container) "the launcher made Codex's folder"
+  } else {
+    Assert-True $false 'the Store app started through its alias'
+  }
+  $aliasLog = Join-Path $twHome 'logs\launcher.log'
+  Assert-True (Wait-Until { [IO.File]::ReadAllText($aliasLog) -match 'fakestore\.alias: looking after process' } 15) 'the launcher found it'
+  Remove-Item -LiteralPath (Join-Path $aliasData 'stay.txt')
+  Assert-True (Wait-Until { @(Get-ProcessesFor $aliasData).Count -eq 0 -and @(Get-LaunchersFor 'fakestore.alias').Count -eq 0 } 30) 'it quit, and its launcher too'
+  Remove-Item -LiteralPath $aliasRecordFile, $aliasData -Recurse -Force -ErrorAction SilentlyContinue
 
   # -------------------------------------------------------------------------
   Write-Section 'Storage, options and backups'

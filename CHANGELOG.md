@@ -6,6 +6,31 @@ All notable changes to Twinbar. The format follows
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-16
+
+Codex app twins with their own sign-in.
+
+### Fixed
+
+- A twin of the Codex app (Microsoft Store) was signed in to the same account
+  as the main one: the app's codex.exe keeps the sign-in in
+  `%USERPROFILE%\.codex` unless `CODEX_HOME` says otherwise, and Windows
+  starts Store apps (package activation) without any environment variables
+  of the caller's. A Codex profile now gets `CODEX_HOME` pointing to a
+  `codex` folder in its data folder, and the launcher starts it through its
+  execution alias (`chatgpt-desktop.exe`), which keeps its package identity
+  and passes the environment.
+
+### Added
+
+- A Store app profile with environment variables (`-Environment`) now gets
+  them too, when the app has an execution alias; otherwise Twinbar still says
+  it can't.
+- Updating Twinbar rebuilds the profiles made by an older version that
+  aren't open, so they get what the new version gives them. Open ones are
+  left for `twinbar rebuild`, which `doctor` suggests.
+- Profile records have a new field, `launchAlias`.
+
 ## [0.12.0] - 2026-11-23
 
 VS Code twins with their own Claude Code and Codex, and Antigravity IDE
